@@ -1,0 +1,9 @@
+name: astrbot_plugin_ticket
+display_name: 私信工单
+desc: 仅私信可用的工单系统：提交、回复、关闭、搜索、统计，SQLite 持久化
+short_desc: 私信工单系统，带分类/优先级/通知
+version: v1.0.0
+author: ALingqing_
+repo: https://github.com/lingqinga522-a11y/astrbot_plugin_ticket
+astrbot_version: ">=4.16,<5"
+category: productivity
