@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import secrets
 import sqlite3
@@ -332,6 +333,14 @@ class TicketPlugin(Star):
         except Exception:
             base = Path(__file__).parent / "data"
         self.store = TicketStore(base / "tickets.db")
+        self._data_dir = base
+        self._bind_file = base / "bindings.json"
+        try:
+            self.bindings: dict[str, str] = json.loads(
+                self._bind_file.read_text(encoding="utf-8")
+            )
+        except Exception:
+            self.bindings = {}
         self._hits: dict[str, deque] = defaultdict(deque)
         self._cleanup_task: asyncio.Task | None = None
         logger.info(f"[{PLUGIN_NAME}] 已加载，数据库 {self.store.path}")
@@ -385,19 +394,55 @@ class TicketPlugin(Star):
         return True
 
     def _reply(self, event: AstrMessageEvent, text: str, *rows: Comp.ActionRow):
+        self._maybe_bind(event)
         result = event.chain_result(_md(text, *rows))
         result.use_markdown(True)
         return result
 
-    async def _notify(self, umo: str, text: str) -> None:
+    async def _notify(self, umo: str, text: str) -> bool:
         if not umo:
-            return
+            return False
         try:
             chain = MessageChain([Comp.Plain(text)])
             chain.use_markdown(True)
             await self.context.send_message(umo, chain)
-        except Exception:
-            logger.warning(f"[{PLUGIN_NAME}] 通知发送失败：{umo}")
+            return True
+        except Exception as exc:
+            logger.warning(f"[{PLUGIN_NAME}] 通知发送失败 {umo}: {exc}")
+            return False
+
+    def _maybe_bind(self, event: AstrMessageEvent) -> None:
+        """私聊里自动记住会话，用于后续主动通知。"""
+        if self._is_group(event):
+            return
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        uid = str(event.get_sender_id())
+        if umo and self.bindings.get(uid) != umo:
+            self.bindings[uid] = umo
+            try:
+                self._bind_file.write_text(
+                    json.dumps(self.bindings, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                logger.warning(f"[{PLUGIN_NAME}] 保存会话绑定失败")
+
+    async def _notify_user(self, ticket: "Ticket", text: str) -> bool:
+        targets = [ticket.umo]
+        bound = self.bindings.get(ticket.user_id)
+        if bound and bound not in targets:
+            targets.append(bound)
+        results = [await self._notify(t, text) for t in targets]
+        return any(results)
+
+    async def _notify_admin(self, text: str) -> bool:
+        targets = [self.cfg.admin_umo] if self.cfg.admin_umo else []
+        for aid in self.cfg.admin_ids:
+            bound = self.bindings.get(aid)
+            if bound and bound not in targets:
+                targets.append(bound)
+        results = [await self._notify(t, text) for t in targets]
+        return any(results)
 
     # ------------------------------------------------ 指令
     @filter.command("feedback", alias={"工单", "反馈", "ticket"})
@@ -444,8 +489,7 @@ class TicketPlugin(Star):
                 _btn("ticket:my", "我的工单"),
             ),
         )
-        await self._notify(
-            self.cfg.admin_umo,
+        await self._notify_admin(
             f"## 新工单 `#{ticket.id}`\n\n"
             f"**提交者**　{ticket.user_name}\n"
             f"**分类**　{ticket.category}｜**优先级**　{ticket.priority}\n\n"
@@ -531,17 +575,18 @@ class TicketPlugin(Star):
             self.store.add_message, ticket.id,
             str(event.get_sender_id()), event.get_sender_name(), "admin", text,
         )
-        yield self._reply(
-            event, f"已回复 `#{ticket.id}`。",
-            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
-        )
-        await self._notify(
-            ticket.umo,
+        sent = await self._notify_user(
+            ticket,
             f"## 工单有新回复\n\n"
             f"**编号**　`#{ticket.id}`\n"
             f"**时间**　{_fmt_time(int(time.time()))}\n\n"
             f"{text}\n\n"
             f"> 回复 `/ticket_detail {ticket.id}` 查看完整对话。",
+        )
+        note = "" if sent else "\n\n> 主动推送失败，请让对方用 `/my` 查看回复。"
+        yield self._reply(
+            event, f"已回复 `#{ticket.id}`。{note}",
+            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
         )
 
     @filter.command("close", alias={"关闭"})
@@ -609,8 +654,7 @@ class TicketPlugin(Star):
             event, f"已补充到 `#{ticket.id}`，工单重新进入待处理。",
             _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
         )
-        await self._notify(
-            self.cfg.admin_umo,
+        await self._notify_admin(
             f"## 工单补充 `#{ticket.id}`\n\n"
             f"**提交者**　{ticket.user_name}\n\n{text[:300]}",
         )
@@ -670,6 +714,35 @@ class TicketPlugin(Star):
             f"- 待处理　**{s['open']}**\n"
             f"- 已回复　**{s['replied']}**\n"
             f"- 已关闭　**{s['closed']}**",
+        )
+
+    @filter.command("ticket_bind", alias={"绑定通知", "bind"})
+    async def cmd_bind(self, event: AstrMessageEvent):
+        if self._is_group(event):
+            yield self._reply(event, "请私聊我发送 `/ticket_bind` 来绑定通知会话。")
+            return
+        self._maybe_bind(event)
+        umo = self.bindings.get(str(event.get_sender_id()), "")
+        yield self._reply(event, f"已绑定当前会话：\n\n`{umo}`\n\n后续工单通知会发到这里。")
+
+    @filter.command("ticket_test", alias={"推送自检"})
+    async def cmd_test(self, event: AstrMessageEvent):
+        if not self._is_admin(event):
+            return
+        self._maybe_bind(event)
+        targets = [self.cfg.admin_umo] if self.cfg.admin_umo else []
+        for aid in self.cfg.admin_ids:
+            bound = self.bindings.get(aid)
+            if bound and bound not in targets:
+                targets.append(bound)
+        ok = await self._notify_admin(
+            "## 工单推送自检\n\n如果你看到这条，说明主动推送正常。"
+        )
+        yield self._reply(
+            event,
+            f"推送结果：**{'成功' if ok else '失败'}**\n\n"
+            f"目标 {len(targets)} 个：\n"
+            + ("\n".join(f"- `{t}`" for t in targets) if targets else "- 无（admin_umo 为空且未绑定）"),
         )
 
     @filter.command("ticket_help", alias={"工单帮助"})
@@ -757,4 +830,6 @@ class TicketPlugin(Star):
             "- `/pending`　待处理",
             "- `/search <关键词>`　搜索",
             "- `/ticket_stats`　统计",
+            "- `/ticket_bind`　绑定当前私聊为通知会话",
+            "- `/ticket_test`　主动推送自检",
         ])
