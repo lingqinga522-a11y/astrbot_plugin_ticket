@@ -34,6 +34,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api import message_components as Comp
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
+from astrbot.core.star.filter.custom_filter import CustomFilter
 
 try:
     from astrbot.api.star import StarTools
@@ -47,6 +48,17 @@ PRIORITIES = {"低": "低", "普通": "普通", "高": "高", "紧急": "高"}
 STATUS_LABEL = {"open": "待处理", "replied": "已回复", "closed": "已关闭"}
 
 BUTTON_FALLBACK = "当前平台不支持按钮，可直接使用文字指令：/my /ticket_detail <编号>"
+
+REPLY_TTL = 600  # 待回复状态有效期（秒）
+_PLUGIN_REF = None
+
+
+class PendingReplyFilter(CustomFilter):
+    """只在该管理员处于待回复状态时放行消息。"""
+
+    def filter(self, event: AstrMessageEvent, cfg) -> bool:
+        plugin = _PLUGIN_REF
+        return bool(plugin and plugin.has_pending(event))
 
 
 # --------------------------------------------------------------------------- #
@@ -341,8 +353,17 @@ class TicketPlugin(Star):
             )
         except Exception:
             self.bindings = {}
+        self._pending_file = base / "pending.json"
+        try:
+            self.pending: dict[str, dict] = json.loads(
+                self._pending_file.read_text(encoding="utf-8")
+            )
+        except Exception:
+            self.pending = {}
         self._hits: dict[str, deque] = defaultdict(deque)
         self._cleanup_task: asyncio.Task | None = None
+        global _PLUGIN_REF
+        _PLUGIN_REF = self
         logger.info(f"[{PLUGIN_NAME}] 已加载，数据库 {self.store.path}")
 
     async def initialize(self) -> None:
@@ -399,17 +420,45 @@ class TicketPlugin(Star):
         result.use_markdown(True)
         return result
 
-    async def _notify(self, umo: str, text: str) -> bool:
+    async def _notify(self, umo: str, text: str, *rows: Comp.ActionRow) -> bool:
         if not umo:
             return False
         try:
-            chain = MessageChain([Comp.Plain(text)])
+            chain = MessageChain(_md(text, *rows))
             chain.use_markdown(True)
             await self.context.send_message(umo, chain)
             return True
         except Exception as exc:
             logger.warning(f"[{PLUGIN_NAME}] 通知发送失败 {umo}: {exc}")
             return False
+
+    # ---- 待回复状态 ----
+    def _save_pending(self) -> None:
+        try:
+            self._pending_file.write_text(
+                json.dumps(self.pending, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            logger.warning(f"[{PLUGIN_NAME}] 保存待回复状态失败")
+
+    def has_pending(self, event: AstrMessageEvent) -> bool:
+        uid = str(event.get_sender_id())
+        rec = self.pending.get(uid)
+        if not rec:
+            return False
+        if time.time() > float(rec.get("exp", 0)):
+            self.pending.pop(uid, None)
+            self._save_pending()
+            return False
+        return True
+
+    def _set_pending(self, uid: str, ticket_id: str) -> None:
+        self.pending[uid] = {"ticket": ticket_id, "exp": time.time() + REPLY_TTL}
+        self._save_pending()
+
+    def _clear_pending(self, uid: str) -> None:
+        if self.pending.pop(uid, None) is not None:
+            self._save_pending()
 
     def _maybe_bind(self, event: AstrMessageEvent) -> None:
         """私聊里自动记住会话，用于后续主动通知。"""
@@ -427,21 +476,21 @@ class TicketPlugin(Star):
             except Exception:
                 logger.warning(f"[{PLUGIN_NAME}] 保存会话绑定失败")
 
-    async def _notify_user(self, ticket: "Ticket", text: str) -> bool:
+    async def _notify_user(self, ticket: "Ticket", text: str, *rows: Comp.ActionRow) -> bool:
         targets = [ticket.umo]
         bound = self.bindings.get(ticket.user_id)
         if bound and bound not in targets:
             targets.append(bound)
-        results = [await self._notify(t, text) for t in targets]
+        results = [await self._notify(t, text, *rows) for t in targets]
         return any(results)
 
-    async def _notify_admin(self, text: str) -> bool:
+    async def _notify_admin(self, text: str, *rows: Comp.ActionRow) -> bool:
         targets = [self.cfg.admin_umo] if self.cfg.admin_umo else []
         for aid in self.cfg.admin_ids:
             bound = self.bindings.get(aid)
             if bound and bound not in targets:
                 targets.append(bound)
-        results = [await self._notify(t, text) for t in targets]
+        results = [await self._notify(t, text, *rows) for t in targets]
         return any(results)
 
     # ------------------------------------------------ 指令
@@ -494,6 +543,13 @@ class TicketPlugin(Star):
             f"**提交者**　{ticket.user_name}\n"
             f"**分类**　{ticket.category}｜**优先级**　{ticket.priority}\n\n"
             f"{ticket.content[:300]}",
+            _row(
+                _btn(f"ticket:reply:{ticket.id}", "回复",
+                     style=Comp.Button.Style.PRIMARY),
+                _btn(f"ticket:detail:{ticket.id}", "查看详情"),
+                _btn(f"ticket:close:{ticket.id}", "关闭",
+                     style=Comp.Button.Style.DANGER),
+            ),
         )
 
     @filter.command("my", alias={"我的工单"})
@@ -657,6 +713,11 @@ class TicketPlugin(Star):
         await self._notify_admin(
             f"## 工单补充 `#{ticket.id}`\n\n"
             f"**提交者**　{ticket.user_name}\n\n{text[:300]}",
+            _row(
+                _btn(f"ticket:reply:{ticket.id}", "回复",
+                     style=Comp.Button.Style.PRIMARY),
+                _btn(f"ticket:detail:{ticket.id}", "查看详情"),
+            ),
         )
 
     @filter.command("pending", alias={"待处理"})
@@ -775,6 +836,22 @@ class TicketPlugin(Star):
         if action == "help":
             yield self._reply(event, self._help())
             return
+        if action == "reply" and len(parts) >= 3:
+            if not self._is_admin(event):
+                yield self._reply(event, "只有管理员可以回复工单。")
+                return
+            self._set_pending(str(event.get_sender_id()), parts[2])
+            yield self._reply(
+                event,
+                f"正在回复 `#{parts[2]}`。\n\n"
+                f"请直接发送回复内容（{REPLY_TTL // 60} 分钟内有效），发送 `/cancel` 取消。",
+                _row(_btn("ticket:cancel", "取消", style=Comp.Button.Style.DANGER)),
+            )
+            return
+        if action == "cancel":
+            self._clear_pending(str(event.get_sender_id()))
+            yield self._reply(event, "已取消回复。")
+            return
         if action == "follow" and len(parts) >= 3:
             yield self._reply(
                 event,
@@ -810,6 +887,48 @@ class TicketPlugin(Star):
                     _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
                 )
 
+    @filter.custom_filter(PendingReplyFilter, False)
+    async def on_pending_message(self, event: AstrMessageEvent):
+        """待回复状态下，把管理员的下一句话当作回复内容。"""
+        uid = str(event.get_sender_id())
+        text = (event.message_str or "").strip()
+        if text in ("/cancel", "取消", "/退出"):
+            self._clear_pending(uid)
+            yield self._reply(event, "已取消回复。")
+            return
+        if not text or text.startswith("/"):
+            return
+        rec = self.pending.get(uid) or {}
+        tid = rec.get("ticket")
+        ticket = await asyncio.to_thread(self.store.get, tid) if tid else None
+        if ticket is None:
+            self._clear_pending(uid)
+            yield self._reply(event, "工单不存在，已退出回复状态。")
+            return
+        if len(text) > self.cfg.max_content:
+            yield self._reply(event, f"太长了，控制在 {self.cfg.max_content} 字以内。")
+            return
+
+        await asyncio.to_thread(
+            self.store.add_message, ticket.id,
+            uid, event.get_sender_name(), "admin", text,
+        )
+        self._clear_pending(uid)
+        sent = await self._notify_user(
+            ticket,
+            f"## 工单有新回复\n\n"
+            f"**编号**　`#{ticket.id}`\n"
+            f"**时间**　{_fmt_time(int(time.time()))}\n\n"
+            f"{text}\n\n"
+            f"> 回复 `/ticket_detail {ticket.id}` 查看完整对话。",
+            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+        )
+        note = "" if sent else "\n\n> 主动推送失败，请让对方用 `/my` 查看。"
+        yield self._reply(
+            event, f"已回复 `#{ticket.id}`。{note}",
+            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+        )
+
     @staticmethod
     def _help() -> str:
         return "\n".join([
@@ -825,6 +944,7 @@ class TicketPlugin(Star):
             "",
             "**管理员**",
             "",
+            "- 点通知里的「回复」按钮，直接发下一句话即可",
             "- `/reply <编号> <内容>`　回复并私信通知",
             "- `/reopen <编号>`　重开",
             "- `/pending`　待处理",
