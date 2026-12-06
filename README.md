@@ -48,6 +48,8 @@ WebUI → 插件 → 重载。
 | `/pending` | 待处理列表 | 管理员 |
 | `/search <关键词>` | 搜索 | 管理员 |
 | `/ticket_stats` | 统计 | 管理员 |
+| `/ticket_bind` | 把当前私聊绑定为通知会话 | 所有人 |
+| `/ticket_test` | 主动推送自检 | 管理员 |
 | `/ticket_help` | 帮助 | 所有人 |
 
 ## 用法示例
