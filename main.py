@@ -503,7 +503,19 @@ class TicketPlugin(Star):
 
         payload = _strip(event.message_str)
         if not payload:
-            yield self._reply(event, self._help())
+            yield self._reply(
+                event,
+                "## 提交工单\n\n"
+                "发送 `/feedback <内容>`\n\n"
+                "可选前缀：\n"
+                "- `[bug]` `[建议]` `[申诉]`　分类\n"
+                "- `!高`　标记优先级\n\n"
+                "例如：`/feedback [bug] !高 主城传送卡住`",
+                _row(
+                    _btn("ticket:my", "我的工单"),
+                    _btn("ticket:help", "完整帮助"),
+                ),
+            )
             return
         if not self._rate_ok(str(event.get_sender_id())):
             yield self._reply(event, "提交太频繁了，稍后再试。")
