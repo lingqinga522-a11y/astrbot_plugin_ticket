@@ -1,20 +1,21 @@
-"""私信工单插件。
+"""私信工单插件（Markdown + 按钮版）。
 
-只在私聊中响应，群聊默认静默（避免刷屏与信息泄露）。
+只在私聊中响应，群聊默认静默。
 
 指令：
-    /feedback <内容>        提交工单（别名：/工单 /反馈）
+    /feedback <内容>        提交工单（别名 /工单 /反馈）
     /my                     我的工单
-    /ticket <编号>          工单详情
+    /ticket_detail <编号>   工单详情
     /reply <编号> <内容>    回复（管理员）
     /close <编号>           关闭（本人或管理员）
     /reopen <编号>          重开（管理员）
-    /pending                待处理列表（管理员）
+    /pending                待处理（管理员）
     /search <关键词>        搜索（管理员）
-    /stats                  统计（管理员）
-    /help                   帮助
+    /ticket_stats           统计（管理员）
+    /ticket_help            帮助
 
-工单编号形如 #f1f3396f。数据存 SQLite，重启不丢。
+回复使用 QQ 官方 Markdown；按钮通过 ActionRow 下发，点击由 button_action 接收。
+不支持按钮的平台会自动回退为文字说明。
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
+from astrbot.api import message_components as Comp
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
@@ -39,15 +41,11 @@ except Exception:  # pragma: no cover
 
 PLUGIN_NAME = "astrbot_plugin_ticket"
 
-CATEGORIES = {
-    "bug": "故障",
-    "建议": "建议",
-    "建议反馈": "建议",
-    "申诉": "申诉",
-    "其他": "其他",
-}
+CATEGORIES = {"bug": "故障", "建议": "建议", "申诉": "申诉", "其他": "其他"}
 PRIORITIES = {"低": "低", "普通": "普通", "高": "高", "紧急": "高"}
 STATUS_LABEL = {"open": "待处理", "replied": "已回复", "closed": "已关闭"}
+
+BUTTON_FALLBACK = "当前平台不支持按钮，可直接使用文字指令：/my /ticket_detail <编号>"
 
 
 # --------------------------------------------------------------------------- #
@@ -104,8 +102,6 @@ class Ticket:
 
 
 class TicketStore:
-    """SQLite 存储。所有方法均为同步，由插件用 to_thread 调用。"""
-
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,20 +148,19 @@ class TicketStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_ticket ON messages(ticket_id)")
 
-    # ---- 写入 ----
     def create(
         self, user_id: str, user_name: str, umo: str, content: str,
         category: str, priority: str,
     ) -> Ticket:
         now = int(time.time())
         with self._connect() as conn:
+            tid = secrets.token_hex(4)
             for _ in range(5):
-                tid = secrets.token_hex(4)
-                exists = conn.execute(
+                if not conn.execute(
                     "SELECT 1 FROM tickets WHERE id = ?", (tid,)
-                ).fetchone()
-                if not exists:
+                ).fetchone():
                     break
+                tid = secrets.token_hex(4)
             conn.execute(
                 "INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (tid, user_id, user_name, umo, content, category, priority,
@@ -214,7 +209,6 @@ class TicketStore:
                 conn.execute("DELETE FROM tickets WHERE id = ?", (row["id"],))
         return len(rows)
 
-    # ---- 读取 ----
     def get(self, ticket_id: str) -> Ticket | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -251,7 +245,7 @@ class TicketStore:
             rows = conn.execute(
                 "SELECT * FROM tickets WHERE content LIKE ? OR id LIKE ? "
                 "ORDER BY updated_at DESC LIMIT ?",
-                (like, f"%{keyword}%", limit),
+                (like, like, limit),
             ).fetchall()
         return [self._row(r) for r in rows]
 
@@ -280,37 +274,50 @@ class TicketStore:
 
 
 # --------------------------------------------------------------------------- #
-# 文本
+# 文本与按钮
 # --------------------------------------------------------------------------- #
 def _fmt_time(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 def _parse_meta(text: str) -> tuple[str, str, str]:
-    """从正文里解析 [分类] 与 !优先级 前缀。"""
-    category = "其他"
-    priority = "普通"
+    category, priority = "其他", "普通"
     body = text.strip()
-
     m = re.match(r"^\s*[\[【]([^\]】]+)[\]】]\s*", body)
     if m:
         key = m.group(1).strip().lower()
         category = CATEGORIES.get(key, CATEGORIES.get(m.group(1).strip(), "其他"))
         body = body[m.end():].strip()
-
     m = re.match(r"^\s*[!！](低|普通|高|紧急)\s*", body)
     if m:
         priority = PRIORITIES.get(m.group(1), "普通")
         body = body[m.end():].strip()
-
     return body, category, priority
 
 
-def _ticket_line(t: Ticket) -> str:
-    return (
-        f"#{t.id} [{STATUS_LABEL.get(t.status, t.status)}] "
-        f"{t.category}/{t.priority} {t.content[:40]}"
-    )
+def _btn(btn_id: str, label: str, *, style=None, data=None, url=None) -> Comp.Button:
+    if url:
+        action = Comp.Button.UrlAction(url=url)
+    else:
+        action = Comp.Button.CallbackAction(data=data)
+    return Comp.Button(id=btn_id, label=label, action=action,
+                       style=style or Comp.Button.Style.DEFAULT)
+
+
+def _row(*buttons: Comp.Button) -> Comp.ActionRow:
+    return Comp.ActionRow(buttons=list(buttons), fallback_text=BUTTON_FALLBACK)
+
+
+def _md(text: str, *rows: Comp.ActionRow):
+    """构造 Markdown 消息链；buttons 作为 ActionRow 追加。"""
+    chain = [Comp.Plain(text), *rows] if rows else [Comp.Plain(text)]
+    return chain
+
+
+def _strip(message: str) -> str:
+    text = (message or "").strip()
+    parts = text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -377,64 +384,72 @@ class TicketPlugin(Star):
         q.append(now)
         return True
 
+    def _reply(self, event: AstrMessageEvent, text: str, *rows: Comp.ActionRow):
+        result = event.chain_result(_md(text, *rows))
+        result.use_markdown(True)
+        return result
+
     async def _notify(self, umo: str, text: str) -> None:
         if not umo:
             return
         try:
-            await self.context.send_message(umo, MessageChain().message(text))
+            chain = MessageChain([Comp.Plain(text)])
+            chain.use_markdown(True)
+            await self.context.send_message(umo, chain)
         except Exception:
             logger.warning(f"[{PLUGIN_NAME}] 通知发送失败：{umo}")
 
-    def _guard(self, event: AstrMessageEvent) -> str | None:
-        if self.cfg.dm_only and self._is_group(event):
-            return "请私信我提交工单。" if self.cfg.group_hint else None
-        return None
-
-    # ------------------------------------------------ 入口
+    # ------------------------------------------------ 指令
     @filter.command("feedback", alias={"工单", "反馈", "ticket"})
     async def cmd_feedback(self, event: AstrMessageEvent):
-        """提交工单，例如：/feedback [bug] 主城传送卡住"""
-        hint = self._guard(event)
-        if hint is None and self.cfg.dm_only and self._is_group(event):
-            return
-        if hint:
-            yield event.plain_result(hint)
+        if self.cfg.dm_only and self._is_group(event):
+            if self.cfg.group_hint:
+                yield event.plain_result("请私信我提交工单。")
             return
 
         payload = _strip(event.message_str)
         if not payload:
-            yield event.plain_result(self._help())
+            yield self._reply(event, self._help())
             return
-
         if not self._rate_ok(str(event.get_sender_id())):
-            yield event.plain_result("提交太频繁了，稍后再试。")
+            yield self._reply(event, "提交太频繁了，稍后再试。")
             return
 
         body, category, priority = _parse_meta(payload)
         if not body:
-            yield event.plain_result("正文不能为空。")
+            yield self._reply(event, "正文不能为空。")
             return
         if len(body) > self.cfg.max_content:
-            yield event.plain_result(f"太长了，控制在 {self.cfg.max_content} 字以内。")
+            yield self._reply(event, f"太长了，控制在 {self.cfg.max_content} 字以内。")
             return
 
         ticket = await asyncio.to_thread(
             self.store.create,
-            str(event.get_sender_id()),
-            event.get_sender_name(),
+            str(event.get_sender_id()), event.get_sender_name(),
             str(getattr(event, "unified_msg_origin", "") or ""),
             body, category, priority,
         )
-        yield event.plain_result(
-            f"工单编号: #{ticket.id}\n"
-            f"分类：{ticket.category}｜优先级：{ticket.priority}\n"
-            "工单创建成功，开发者会通过私信回复你。"
+        text = (
+            f"## 工单已创建\n\n"
+            f"**编号**　`#{ticket.id}`\n"
+            f"**分类**　{ticket.category}\n"
+            f"**优先级**　{ticket.priority}\n\n"
+            f"> 开发者会通过私信回复你。"
+        )
+        yield self._reply(
+            event, text,
+            _row(
+                _btn(f"ticket:detail:{ticket.id}", "查看详情",
+                     style=Comp.Button.Style.PRIMARY),
+                _btn("ticket:my", "我的工单"),
+            ),
         )
         await self._notify(
             self.cfg.admin_umo,
-            f"新工单 #{ticket.id}\n"
-            f"提交者：{ticket.user_name}\n"
-            f"{ticket.category}/{ticket.priority}｜{ticket.content[:120]}",
+            f"## 新工单 `#{ticket.id}`\n\n"
+            f"**提交者**　{ticket.user_name}\n"
+            f"**分类**　{ticket.category}｜**优先级**　{ticket.priority}\n\n"
+            f"{ticket.content[:300]}",
         )
 
     @filter.command("my", alias={"我的工单"})
@@ -445,37 +460,54 @@ class TicketPlugin(Star):
             self.store.by_user, str(event.get_sender_id()), self.cfg.list_page_size
         )
         if not rows:
-            yield event.plain_result("你还没有工单。发送 /feedback <内容> 提交。")
+            yield self._reply(event, "你还没有工单。发送 `/feedback <内容>` 提交。")
             return
-        lines = ["你的工单："]
-        lines.extend(_ticket_line(t) for t in rows)
-        yield event.plain_result("\n".join(lines))
+        lines = ["## 我的工单", ""]
+        for t in rows:
+            lines.append(
+                f"- `#{t.id}`　**{STATUS_LABEL.get(t.status, t.status)}**　"
+                f"{t.category}/{t.priority}　{t.content[:30]}"
+            )
+        yield self._reply(event, "\n".join(lines), _row(_btn("ticket:help", "帮助")))
 
     @filter.command("ticket_detail", alias={"详情", "detail"})
     async def cmd_detail(self, event: AstrMessageEvent):
         if self.cfg.dm_only and self._is_group(event):
             return
-        target = _strip(event.message_str).lstrip("#").strip()
+        yield await self._detail_result(event, _strip(event.message_str).lstrip("#").strip())
+
+    async def _detail_result(self, event: AstrMessageEvent, target: str):
         if not target:
-            yield event.plain_result("用法：/ticket_detail <编号>")
-            return
+            return self._reply(event, "用法：`/ticket_detail <编号>`")
         ticket = await asyncio.to_thread(self.store.get, target)
         if ticket is None:
-            yield event.plain_result("没找到这个工单。")
-            return
+            return self._reply(event, "没找到这个工单。")
         if ticket.user_id != str(event.get_sender_id()) and not self._is_admin(event):
-            yield event.plain_result("这不是你的工单。")
-            return
+            return self._reply(event, "这不是你的工单。")
+
         msgs = await asyncio.to_thread(self.store.messages, ticket.id, 20)
         lines = [
-            f"#{ticket.id}｜{STATUS_LABEL.get(ticket.status)}",
-            f"{ticket.category}/{ticket.priority}｜{_fmt_time(ticket.created_at)}",
+            f"## `#{ticket.id}`",
+            "",
+            f"> **状态**　{STATUS_LABEL.get(ticket.status, ticket.status)}",
+            f"> **分类**　{ticket.category}｜**优先级**　{ticket.priority}",
+            f"> **创建**　{_fmt_time(ticket.created_at)}",
+            "",
+            "**对话**",
             "",
         ]
         for m in msgs:
-            tag = "你" if m["role"] == "user" else "开发者"
-            lines.append(f"{tag}：{m['content'][:200]}")
-        yield event.plain_result("\n".join(lines))
+            who = "你" if m["role"] == "user" else "开发者"
+            lines.append(f"**{who}**：{m['content'][:200]}")
+        rows = []
+        if ticket.user_id == str(event.get_sender_id()) or self._is_admin(event):
+            rows.append(_btn(f"ticket:close:{ticket.id}", "关闭工单",
+                             style=Comp.Button.Style.DANGER))
+        if self._is_admin(event):
+            rows.append(_btn(f"ticket:reopen:{ticket.id}", "重开",
+                             style=Comp.Button.Style.SUCCESS))
+        rows.append(_btn("ticket:my", "我的工单"))
+        return self._reply(event, "\n".join(lines), _row(*rows))
 
     @filter.command("reply", alias={"回复"})
     async def cmd_reply(self, event: AstrMessageEvent):
@@ -488,22 +520,27 @@ class TicketPlugin(Star):
         target = target.lstrip("#")
         text = text.strip()
         if not target or not text:
-            yield event.plain_result("用法：/reply <编号> <内容>")
+            yield self._reply(event, "用法：`/reply <编号> <内容>`")
             return
         ticket = await asyncio.to_thread(self.store.get, target)
         if ticket is None:
-            yield event.plain_result("没找到这个工单。")
+            yield self._reply(event, "没找到这个工单。")
             return
         await asyncio.to_thread(
             self.store.add_message, ticket.id,
             str(event.get_sender_id()), event.get_sender_name(), "admin", text,
         )
-        yield event.plain_result(f"已回复 #{ticket.id}。")
+        yield self._reply(
+            event, f"已回复 `#{ticket.id}`。",
+            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+        )
         await self._notify(
             ticket.umo,
-            f"工单编号: #{ticket.id}\n"
-            f"回复内容：{text}\n"
-            f"回复时间：{_fmt_time(int(time.time()))}",
+            f"## 工单有新回复\n\n"
+            f"**编号**　`#{ticket.id}`\n"
+            f"**时间**　{_fmt_time(int(time.time()))}\n\n"
+            f"{text}\n\n"
+            f"> 回复 `/ticket_detail {ticket.id}` 查看完整对话。",
         )
 
     @filter.command("close", alias={"关闭"})
@@ -513,13 +550,16 @@ class TicketPlugin(Star):
         target = _strip(event.message_str).lstrip("#").strip()
         ticket = await asyncio.to_thread(self.store.get, target) if target else None
         if ticket is None:
-            yield event.plain_result("用法：/close <编号>")
+            yield self._reply(event, "用法：`/close <编号>`")
             return
         if ticket.user_id != str(event.get_sender_id()) and not self._is_admin(event):
-            yield event.plain_result("你没有权限关闭这个工单。")
+            yield self._reply(event, "你没有权限关闭这个工单。")
             return
         await asyncio.to_thread(self.store.set_status, ticket.id, "closed")
-        yield event.plain_result(f"已关闭 #{ticket.id}。")
+        yield self._reply(
+            event, f"已关闭 `#{ticket.id}`。",
+            _row(_btn("ticket:my", "我的工单")),
+        )
 
     @filter.command("reopen", alias={"重开"})
     async def cmd_reopen(self, event: AstrMessageEvent):
@@ -530,10 +570,13 @@ class TicketPlugin(Star):
         target = _strip(event.message_str).lstrip("#").strip()
         ticket = await asyncio.to_thread(self.store.get, target) if target else None
         if ticket is None:
-            yield event.plain_result("用法：/reopen <编号>")
+            yield self._reply(event, "用法：`/reopen <编号>`")
             return
         await asyncio.to_thread(self.store.set_status, ticket.id, "open")
-        yield event.plain_result(f"已重开 #{ticket.id}。")
+        yield self._reply(
+            event, f"已重开 `#{ticket.id}`。",
+            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+        )
 
     @filter.command("pending", alias={"待处理"})
     async def cmd_pending(self, event: AstrMessageEvent):
@@ -545,11 +588,14 @@ class TicketPlugin(Star):
             self.store.by_status, "open", self.cfg.list_page_size
         )
         if not rows:
-            yield event.plain_result("没有待处理的工单。")
+            yield self._reply(event, "没有待处理的工单。")
             return
-        lines = [f"待处理 {len(rows)} 条："]
-        lines.extend(_ticket_line(t) for t in rows)
-        yield event.plain_result("\n".join(lines))
+        lines = [f"## 待处理（{len(rows)}）", ""]
+        for t in rows:
+            lines.append(
+                f"- `#{t.id}`　{t.category}/{t.priority}　{t.content[:30]}"
+            )
+        yield self._reply(event, "\n".join(lines))
 
     @filter.command("search", alias={"搜索"})
     async def cmd_search(self, event: AstrMessageEvent):
@@ -559,15 +605,18 @@ class TicketPlugin(Star):
             return
         kw = _strip(event.message_str)
         if not kw:
-            yield event.plain_result("用法：/search <关键词>")
+            yield self._reply(event, "用法：`/search <关键词>`")
             return
         rows = await asyncio.to_thread(self.store.search, kw, self.cfg.list_page_size)
         if not rows:
-            yield event.plain_result(f"没搜到「{kw}」。")
+            yield self._reply(event, f"没搜到「{kw}」。")
             return
-        lines = [f"搜索「{kw}」："]
-        lines.extend(_ticket_line(t) for t in rows)
-        yield event.plain_result("\n".join(lines))
+        lines = [f"## 搜索「{kw}」", ""]
+        for t in rows:
+            lines.append(
+                f"- `#{t.id}`　**{STATUS_LABEL.get(t.status, t.status)}**　{t.content[:30]}"
+            )
+        yield self._reply(event, "\n".join(lines))
 
     @filter.command("ticket_stats", alias={"统计"})
     async def cmd_stats(self, event: AstrMessageEvent):
@@ -576,37 +625,91 @@ class TicketPlugin(Star):
         if not self._is_admin(event):
             return
         s = await asyncio.to_thread(self.store.stats)
-        yield event.plain_result(
-            f"工单统计\n"
-            f"总数：{s['total']}｜今日：{s['today']}\n"
-            f"待处理：{s['open']}｜已回复：{s['replied']}｜已关闭：{s['closed']}"
+        yield self._reply(
+            event,
+            f"## 工单统计\n\n"
+            f"- 总数　**{s['total']}**\n"
+            f"- 今日　**{s['today']}**\n"
+            f"- 待处理　**{s['open']}**\n"
+            f"- 已回复　**{s['replied']}**\n"
+            f"- 已关闭　**{s['closed']}**",
         )
 
     @filter.command("ticket_help", alias={"工单帮助"})
     async def cmd_help(self, event: AstrMessageEvent):
         if self.cfg.dm_only and self._is_group(event):
             return
-        yield event.plain_result(self._help())
+        yield self._reply(
+            event, self._help(), _row(_btn("ticket:my", "我的工单"))
+        )
 
-    # ------------------------------------------------ 文本
+    # ------------------------------------------------ 按钮回调
+    @filter.button_action()
+    async def on_button(self, event: AstrMessageEvent):
+        interaction = event.get_button_interaction()
+        if interaction is None:
+            return
+        action_id = interaction.action_id or ""
+        if not action_id.startswith("ticket:"):
+            return
+        if self.cfg.dm_only and self._is_group(event):
+            return
+
+        parts = action_id.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+
+        if action == "my":
+            async for res in self.cmd_my(event):
+                yield res
+            return
+        if action == "help":
+            yield self._reply(event, self._help())
+            return
+        if action in ("detail", "close", "reopen") and len(parts) >= 3:
+            ticket_id = parts[2]
+            if action == "detail":
+                yield await self._detail_result(event, ticket_id)
+                return
+            ticket = await asyncio.to_thread(self.store.get, ticket_id)
+            if ticket is None:
+                yield self._reply(event, "没找到这个工单。")
+                return
+            if action == "close":
+                if ticket.user_id != str(event.get_sender_id()) and not self._is_admin(event):
+                    yield self._reply(event, "你没有权限关闭这个工单。")
+                    return
+                await asyncio.to_thread(self.store.set_status, ticket.id, "closed")
+                yield self._reply(
+                    event, f"已关闭 `#{ticket.id}`。",
+                    _row(_btn("ticket:my", "我的工单")),
+                )
+                return
+            if action == "reopen":
+                if not self._is_admin(event):
+                    yield self._reply(event, "只有管理员可以重开。")
+                    return
+                await asyncio.to_thread(self.store.set_status, ticket.id, "open")
+                yield self._reply(
+                    event, f"已重开 `#{ticket.id}`。",
+                    _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+                )
+
     @staticmethod
     def _help() -> str:
         return "\n".join([
-            "私信工单 · 指令",
-            "/feedback <内容>        提交工单",
-            "  可加前缀： [bug] 分类，!高 优先级",
-            "/my                     我的工单",
-            "/ticket_detail <编号>   工单详情",
-            "/close <编号>           关闭工单",
-            "/reply <编号> <内容>    回复（管理员）",
-            "/reopen <编号>          重开（管理员）",
-            "/pending                待处理（管理员）",
-            "/search <关键词>        搜索（管理员）",
-            "/ticket_stats           统计（管理员）",
+            "## 私信工单",
+            "",
+            "- `/feedback <内容>`　提交工单",
+            "  可加前缀 `[bug]` 分类、`!高` 优先级",
+            "- `/my`　我的工单",
+            "- `/ticket_detail <编号>`　工单详情",
+            "- `/close <编号>`　关闭工单",
+            "",
+            "**管理员**",
+            "",
+            "- `/reply <编号> <内容>`　回复并私信通知",
+            "- `/reopen <编号>`　重开",
+            "- `/pending`　待处理",
+            "- `/search <关键词>`　搜索",
+            "- `/ticket_stats`　统计",
         ])
-
-
-def _strip(message: str) -> str:
-    text = (message or "").strip()
-    parts = text.split(maxsplit=1)
-    return parts[1].strip() if len(parts) > 1 else ""
