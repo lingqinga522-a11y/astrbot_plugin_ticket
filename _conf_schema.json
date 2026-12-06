@@ -1,0 +1,53 @@
+{
+  "admin_ids": {
+    "type": "string",
+    "description": "管理员 ID",
+    "hint": "逗号分隔。留空时只认平台管理员。管理员可回复、关闭、查看全部工单。",
+    "default": ""
+  },
+  "admin_umo": {
+    "type": "string",
+    "description": "新工单通知会话",
+    "hint": "有新工单时推送到这里，格式 platform_id:message_type:session_id。留空则不推送。",
+    "default": ""
+  },
+  "dm_only": {
+    "type": "bool",
+    "description": "仅私信可用",
+    "hint": "开启后群聊里不响应工单指令，避免刷屏和泄露。",
+    "default": true
+  },
+  "group_hint": {
+    "type": "bool",
+    "description": "群聊里提示改用私信",
+    "hint": "开启后群里发指令会收到一句「请私信」，关闭则完全静默。",
+    "default": false
+  },
+  "max_content": {
+    "type": "int",
+    "description": "单条内容上限（字符）",
+    "default": 2000
+  },
+  "rate_limit_count": {
+    "type": "int",
+    "description": "限流次数",
+    "hint": "窗口内最多提交几条工单。",
+    "default": 5
+  },
+  "rate_limit_window": {
+    "type": "int",
+    "description": "限流窗口（秒）",
+    "default": 600
+  },
+  "list_page_size": {
+    "type": "int",
+    "description": "列表条数",
+    "default": 10
+  },
+  "ticket_ttl_days": {
+    "type": "int",
+    "description": "已关闭工单保留天数",
+    "hint": "超期自动清理，0 表示不清理。",
+    "default": 90
+  }
+}
