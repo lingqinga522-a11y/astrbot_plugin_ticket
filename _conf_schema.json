@@ -14,8 +14,8 @@
   "dm_only": {
     "type": "bool",
     "description": "仅私信可用",
-    "hint": "开启后群聊里不响应工单指令，避免刷屏和泄露。",
-    "default": true
+    "hint": "关闭后群聊与私信都能使用；开启则群里完全不响应。",
+    "default": false
   },
   "group_hint": {
     "type": "bool",
