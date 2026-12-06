@@ -55,7 +55,7 @@ BUTTON_FALLBACK = "当前平台不支持按钮，可直接使用文字指令：/
 class TicketConfig:
     admin_ids: set[str]
     admin_umo: str = ""
-    dm_only: bool = True
+    dm_only: bool = False
     group_hint: bool = False
     max_content: int = 2000
     rate_limit_count: int = 5
@@ -74,7 +74,7 @@ class TicketConfig:
         return cls(
             admin_ids=ids,
             admin_umo=str(raw.get("admin_umo", "") or "").strip(),
-            dm_only=bool(raw.get("dm_only", True)),
+            dm_only=bool(raw.get("dm_only", False)),
             group_hint=bool(raw.get("group_hint", False)),
             max_content=max(50, int(raw.get("max_content", 2000) or 2000)),
             rate_limit_count=max(1, int(raw.get("rate_limit_count", 5) or 5)),
@@ -506,6 +506,7 @@ class TicketPlugin(Star):
         if self._is_admin(event):
             rows.append(_btn(f"ticket:reopen:{ticket.id}", "重开",
                              style=Comp.Button.Style.SUCCESS))
+        rows.append(_btn(f"ticket:follow:{ticket.id}", "补充说明"))
         rows.append(_btn("ticket:my", "我的工单"))
         return self._reply(event, "\n".join(lines), _row(*rows))
 
@@ -565,17 +566,53 @@ class TicketPlugin(Star):
     async def cmd_reopen(self, event: AstrMessageEvent):
         if self.cfg.dm_only and self._is_group(event):
             return
-        if not self._is_admin(event):
-            return
         target = _strip(event.message_str).lstrip("#").strip()
         ticket = await asyncio.to_thread(self.store.get, target) if target else None
         if ticket is None:
             yield self._reply(event, "用法：`/reopen <编号>`")
             return
+        if ticket.user_id != str(event.get_sender_id()) and not self._is_admin(event):
+            yield self._reply(event, "你没有权限重开这个工单。")
+            return
         await asyncio.to_thread(self.store.set_status, ticket.id, "open")
         yield self._reply(
             event, f"已重开 `#{ticket.id}`。",
             _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+        )
+
+    @filter.command("follow", alias={"补充", "追加", "重新提交"})
+    async def cmd_follow(self, event: AstrMessageEvent):
+        """给已有工单补充内容；若已关闭会一并重开。"""
+        if self.cfg.dm_only and self._is_group(event):
+            return
+        payload = _strip(event.message_str)
+        target, _, text = payload.partition(" ")
+        target = target.lstrip("#")
+        text = text.strip()
+        if not target or not text:
+            yield self._reply(event, "用法：`/follow <编号> <补充内容>`")
+            return
+        ticket = await asyncio.to_thread(self.store.get, target)
+        if ticket is None:
+            yield self._reply(event, "没找到这个工单。")
+            return
+        if ticket.user_id != str(event.get_sender_id()) and not self._is_admin(event):
+            yield self._reply(event, "这不是你的工单。")
+            return
+        await asyncio.to_thread(
+            self.store.add_message, ticket.id,
+            str(event.get_sender_id()), event.get_sender_name(), "user", text,
+        )
+        if ticket.status == "closed":
+            await asyncio.to_thread(self.store.set_status, ticket.id, "open")
+        yield self._reply(
+            event, f"已补充到 `#{ticket.id}`，工单重新进入待处理。",
+            _row(_btn(f"ticket:detail:{ticket.id}", "查看详情")),
+        )
+        await self._notify(
+            self.cfg.admin_umo,
+            f"## 工单补充 `#{ticket.id}`\n\n"
+            f"**提交者**　{ticket.user_name}\n\n{text[:300]}",
         )
 
     @filter.command("pending", alias={"待处理"})
@@ -665,6 +702,12 @@ class TicketPlugin(Star):
         if action == "help":
             yield self._reply(event, self._help())
             return
+        if action == "follow" and len(parts) >= 3:
+            yield self._reply(
+                event,
+                f"发送 `/follow {parts[2]} <补充内容>` 即可追加说明；已关闭的工单会自动重开。",
+            )
+            return
         if action in ("detail", "close", "reopen") and len(parts) >= 3:
             ticket_id = parts[2]
             if action == "detail":
@@ -703,7 +746,9 @@ class TicketPlugin(Star):
             "  可加前缀 `[bug]` 分类、`!高` 优先级",
             "- `/my`　我的工单",
             "- `/ticket_detail <编号>`　工单详情",
+            "- `/follow <编号> <内容>`　补充说明 / 重新提交",
             "- `/close <编号>`　关闭工单",
+            "- `/reopen <编号>`　重开（本人或管理员）",
             "",
             "**管理员**",
             "",
